@@ -15,20 +15,28 @@ const sse = (event: string, data: unknown) =>
   encoder.encode(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
 
 function phaseStream(label: string, work: (emit: deployments.Emit) => Promise<unknown>): Response {
+  // The work goes on when the backend leaves: writing to a closed stream would make it fail.
+  let open = true;
   const stream = new ReadableStream<Uint8Array>({
     async start(controller) {
-      const emit: deployments.Emit = (phase, durationMs) => controller.enqueue(sse("phase", { phase, durationMs }));
+      const send = (chunk: Uint8Array) => {
+        if (open) controller.enqueue(chunk);
+      };
+      const emit: deployments.Emit = (phase, durationMs) => send(sse("phase", { phase, durationMs }));
       // Installs and health checks can stay silent for a minute; idle connections get cut.
-      const heartbeat = setInterval(() => controller.enqueue(encoder.encode(": ping\n\n")), 10_000);
+      const heartbeat = setInterval(() => send(encoder.encode(": ping\n\n")), 10_000);
       try {
-        controller.enqueue(sse("done", await work(emit)));
+        send(sse("done", await work(emit)));
       } catch (error) {
         console.error(`${label} failed: ${toApiError(error).message}`);
-        controller.enqueue(sse("failed", toApiError(error)));
+        send(sse("failed", toApiError(error)));
       } finally {
         clearInterval(heartbeat);
       }
-      controller.close();
+      if (open) controller.close();
+    },
+    cancel() {
+      open = false;
     },
   });
   return new Response(stream, {
@@ -60,13 +68,13 @@ export const serviceRoutes = new Elysia()
   .post(
     "/deployments/:id/:action",
     async ({ params, set }) => {
-      await pm2.control(deployments.find(params.id).release, params.action);
+      await (params.action === "stop" ? deployments.stop(params.id) : deployments.restart(params.id));
       set.status = 204;
     },
     {
       params: t.Object({
         id: t.String({ pattern: ID_PATTERN }),
-        action: t.Union([t.Literal("stop"), t.Literal("start"), t.Literal("restart")]),
+        action: t.Union([t.Literal("stop"), t.Literal("restart")]),
       }),
     },
   )

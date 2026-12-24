@@ -1,7 +1,8 @@
 import { Elysia } from "elysia";
 import { timingSafeEqual } from "crypto";
 import { config } from "./config";
-import { reconcile } from "./deploy";
+import { forgetDeadPorts, guardMemory, reconcile } from "./deploy";
+import { trimLogs } from "./pm2";
 import { AgentError, toApiError } from "./errors";
 import { syncRoutes, writeWidgetConf } from "./nginx";
 import { gitRoutes, serviceRoutes } from "./routes";
@@ -41,8 +42,11 @@ new Elysia()
   .listen(config.port);
 
 console.log(`Deploy Agent running on port ${config.port}, ${service ? `service ${service}` : "git"}`);
+setInterval(trimLogs, 10_000);
 if (service) {
   writeWidgetConf();
+  await forgetDeadPorts();
+  setInterval(guardMemory, 100);
   // nginx may still be starting; the file is written either way and read at its start.
   await syncRoutes().catch((error) => console.error("initial nginx reload:", String(error)));
   void reconcile();

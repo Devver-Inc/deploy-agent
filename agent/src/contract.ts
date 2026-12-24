@@ -12,6 +12,8 @@ export const ServiceSpec = t.Object({
   install: t.Optional(t.String()),
   build: t.Optional(t.String()),
   start: t.Optional(t.String()),
+  // No HTTP server: no URL, and no answer expected at start.
+  worker: t.Optional(t.Boolean()),
 });
 
 export const Deployment = t.Object({
