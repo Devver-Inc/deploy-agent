@@ -2,10 +2,9 @@ import { expect, test } from "bun:test";
 import { linkSync, mkdirSync, mkdtempSync, readdirSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
-import { HOST_PATTERN, ID_PATTERN, REF_PATTERN } from "./contract";
+import { COMMIT_PATTERN, HOST_PATTERN, ID_PATTERN } from "./contract";
 import { envHash, lockHash, pruneShared } from "./deploy";
 import { routeList, routesMap, widgetConf } from "./nginx";
-import { findApps, parsePush } from "./first-push";
 import { nearestDeployed } from "./git";
 import { lockEntries, pruneStore, seedScript } from "./npm-store";
 import { withRelease } from "./store";
@@ -47,8 +46,8 @@ test("contract patterns accept backend ids and hosts, reject injection", () => {
   expect(re(HOST_PATTERN).test("app-main--65f0c0ffee00000000000abc.preview.devver.app")).toBe(true);
   expect(re(HOST_PATTERN).test("a b.dev")).toBe(false);
   expect(re(HOST_PATTERN).test("x.dev;}")).toBe(false);
-  expect(re(REF_PATTERN).test("feat/x")).toBe(true);
-  expect(re(REF_PATTERN).test("--upload-pack=x")).toBe(false);
+  expect(re(COMMIT_PATTERN).test("a".repeat(40))).toBe(true);
+  expect(re(COMMIT_PATTERN).test("--upload-pack=x")).toBe(false);
 });
 
 test("lock hash follows the lockfile, so unchanged deps are reused", () => {
@@ -154,25 +153,6 @@ test("pnpm projects install with their own lockfile", () => {
   expect(plan.id).toBe("node/pnpm");
   expect(plan.installCommand).toBe("pnpm install --frozen-lockfile");
   expect(plan.startCommand).toBe("pnpm run start");
-});
-
-test("a push event yields the first updated branch and rejects forged files", () => {
-  const sha = "a".repeat(40);
-  const zero = "0".repeat(40);
-  expect(parsePush("app.42.push", `${zero} ${sha} refs/heads/main\n`)).toEqual({ repo: "app", commit: sha });
-  expect(parsePush("app.42.push", `${sha} ${zero} refs/heads/old\n${zero} ${sha} refs/heads/new\n`)).toEqual({ repo: "app", commit: sha });
-  expect(parsePush("app.42.push", `${zero} ${sha} refs/tags/v1\n`)).toBeUndefined();
-  expect(parsePush("../x.42.push", `${zero} ${sha} refs/heads/main\n`)).toBeUndefined();
-  expect(parsePush("app.42.push", `${zero} ;rm refs/heads/main\n`)).toBeUndefined();
-});
-
-test("apps: a root lockfile is one install, otherwise each manifest folder", () => {
-  expect(findApps(["package.json", "pnpm-lock.yaml", "apps/web/package.json"])).toEqual(["."]);
-  expect(findApps(["apps/web/package.json", "apps/web/src/a.ts", "apps/api/requirements.txt", "README.md"]))
-    .toEqual(["apps/api", "apps/web"]);
-  expect(findApps(["apps/web/node_modules/x/package.json", "apps/web/package.json"])).toEqual(["apps/web"]);
-  expect(findApps(["a/b/c/d/package.json"])).toEqual(["."]);
-  expect(findApps(["README.md"])).toEqual(["."]);
 });
 
 test("the parent is the nearest deployed first-parent ancestor, never the commit itself", () => {

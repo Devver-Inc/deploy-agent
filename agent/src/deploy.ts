@@ -1,16 +1,15 @@
 import { createHash } from "crypto";
 import { existsSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "fs";
 import { createServer, type AddressInfo } from "net";
-import { dirname, join, resolve } from "path";
+import { dirname, join } from "path";
 import type { Deployment, DeploymentStatus, Phase, ServiceSpec } from "./contract";
 import { config } from "./config";
 import { AgentError, toApiError } from "./errors";
-import { addRelease, pinCommit, releaseDir, removeRelease, resolveCommit, unpinCommit } from "./git";
 import { syncRoutes } from "./nginx";
 import * as npmStore from "./npm-store";
 import * as pm2 from "./pm2";
 import { resolveRuntime } from "./runtime";
-import { repoState } from "./repo-state";
+import { addRelease, releaseDir, removeRelease } from "./release";
 import { store, type Release } from "./store";
 import { KeyedAsyncMutex } from "./utils/async-mutex";
 import { run, runUserCommand } from "./utils/exec";
@@ -67,9 +66,9 @@ export function envHash(env: Record<string, string> = {}): string {
   return createHash("sha256").update(JSON.stringify(sorted)).digest("hex");
 }
 
-function sameDeployment(r: Release, spec: Deployment, commit: string): boolean {
+function sameDeployment(r: Release, spec: Deployment): boolean {
   return (
-    r.repo === spec.repo && r.commit === commit && r.host === spec.host &&
+    r.repo === spec.repo && r.commit === spec.ref && r.host === spec.host &&
     JSON.stringify(r.service) === JSON.stringify(spec.service) &&
     r.envHash === envHash(spec.env)
   );
@@ -110,7 +109,7 @@ const NODE_MODULES_CACHES = [".vite", ".cache"];
 // `npm ci` would delete the seeded node_modules.
 const NPM_INSTALL_ON_SEED = "npm install --no-save";
 
-// Per hash: a deploy waits for a prepare (or another deploy) installing the same lockfile.
+// Per hash: a deploy waits for another one installing the same lockfile.
 const depsLock = new KeyedAsyncMutex();
 
 function sharedNodeModules(
@@ -177,14 +176,8 @@ export function pruneShared(keep: Set<string>, root = config.paths.caches): void
   npmStore.pruneStore(join(root, npmStore.STORE));
 }
 
-// A prepared install has no release yet; it waits this long for its first deploy.
-const PREPARED_TTL_MS = 60 * 60 * 1000;
-const prepared = new Map<string, number>();
-
 function pruneUnused(): void {
-  const now = Date.now();
-  for (const [hash, until] of prepared) if (until < now) prepared.delete(hash);
-  pruneShared(new Set([...store.all().map((r) => r.lockHash ?? ""), ...inFlight, ...prepared.keys()]));
+  pruneShared(new Set([...store.all().map((r) => r.lockHash ?? ""), ...inFlight]));
 }
 
 type Runtime = ReturnType<typeof resolveRuntime>;
@@ -242,37 +235,13 @@ async function waitHealthy(name: string, port: number, timeoutMs = 60_000): Prom
   }
 }
 
-// Never matches ID_PATTERN, so it cannot collide with a deployment.
-const PREPARE_ID = "_prepare";
-
-export async function prepare(repo: string, commit: string, spec: Pick<ServiceSpec, "root" | "install">): Promise<void> {
-  const release = `${repo}.${Date.now().toString(36)}`;
-  const dir = await addRelease(repo, PREPARE_ID, release, commit);
-  let pinned: string | undefined;
-  try {
-    const servicePath = serviceDir(dir, spec.root);
-    const runtime = resolveRuntime(servicePath);
-    const hash = lockHash(servicePath, spec.root);
-    pinned = hash;
-    inFlight.push(hash);
-    await installDependencies(
-      servicePath, hash, runtime, spec.install ?? runtime?.installCommand, runtime?.environment(servicePath, "install") ?? {},
-    );
-    prepared.set(hash, Date.now() + PREPARED_TTL_MS);
-  } finally {
-    if (pinned) inFlight.splice(inFlight.indexOf(pinned), 1);
-    await removeRelease(repo, PREPARE_ID, release);
-  }
-}
-
 export function deploy(id: string, spec: Deployment, emit: Emit = () => {}) {
   return lock.run(id, () => deployLocked(id, spec, emit));
 }
 
 async function deployLocked(id: string, spec: Deployment, emit: Emit): Promise<DeploymentStatus> {
-  const commit = await resolveCommit(spec.repo, spec.ref);
   const current = store.get(id);
-  if (current && sameDeployment(current, spec, commit)) {
+  if (current && sameDeployment(current, spec)) {
     const procs = await pm2.list();
     if (procs.get(current.release) === "online") {
       if (JSON.stringify(current.aliases ?? []) !== JSON.stringify(spec.aliases ?? [])) {
@@ -290,7 +259,7 @@ async function deployLocked(id: string, spec: Deployment, emit: Emit): Promise<D
   };
 
   const release = `${id}.${Date.now().toString(36)}`;
-  const dir = await addRelease(spec.repo, id, release, commit);
+  const dir = await addRelease(spec.repo, id, release, spec.ref);
   let pinned: string | undefined;
   try {
     const servicePath = serviceDir(dir, spec.service.root);
@@ -298,8 +267,7 @@ async function deployLocked(id: string, spec: Deployment, emit: Emit): Promise<D
     const service = { ...spec.service };
     const dev = !!runtime?.devCommand && !service.build && !service.start;
     if (dev) service.start = runtime!.devCommand;
-    // The install given at `devver init` describes the repo root, not a monorepo app.
-    service.install ??= (servicePath === resolve(dir) ? repoState.install(spec.repo) : undefined) ?? runtime?.installCommand;
+    service.install ??= runtime?.installCommand;
     service.start ??= runtime?.startCommand;
     if (!service.start) {
       throw new AgentError(
@@ -342,10 +310,9 @@ async function deployLocked(id: string, spec: Deployment, emit: Emit): Promise<D
     phase("start");
 
     store.set({
-      id, repo: spec.repo, ref: spec.ref, commit, host: spec.host, aliases: spec.aliases ?? [], service: spec.service,
+      id, repo: spec.repo, ref: spec.ref, commit: spec.ref, host: spec.host, aliases: spec.aliases ?? [], service: spec.service,
       release, port, lockHash: hash, envHash: envHash(spec.env), startedAt: new Date().toISOString(),
     });
-    await pinCommit(spec.repo, id, commit);
     try {
       await syncRoutes({ host: spec.host, port });
     } catch (error) {
@@ -357,7 +324,7 @@ async function deployLocked(id: string, spec: Deployment, emit: Emit): Promise<D
     phase("route");
   } catch (error) {
     await pm2.remove(release);
-    await removeRelease(spec.repo, id, release);
+    removeRelease(id, release);
     throw error;
   } finally {
     if (pinned) inFlight.splice(inFlight.indexOf(pinned), 1);
@@ -365,7 +332,7 @@ async function deployLocked(id: string, spec: Deployment, emit: Emit): Promise<D
 
   if (current) {
     await pm2.remove(current.release);
-    await removeRelease(current.repo, id, current.release);
+    removeRelease(id, current.release);
   }
   pruneUnused();
   return statusOf(store.get(id)!, await pm2.list());
@@ -378,8 +345,7 @@ export function remove(id: string): Promise<void> {
     store.delete(id);
     await syncRoutes();
     await pm2.remove(current.release);
-    await removeRelease(current.repo, id, current.release);
-    await unpinCommit(current.repo, id);
+    removeRelease(id, current.release);
     rmSync(join(config.paths.deployments, id), { recursive: true, force: true });
     pruneUnused();
   });
@@ -396,18 +362,27 @@ export function find(id: string): Release {
   return release;
 }
 
-export async function reconcile(): Promise<void> {
-  const { backendUrl, projectId, secret } = config;
-  if (!backendUrl || !projectId || !secret) return;
-  let desired: ({ id: string } & Deployment)[] | undefined;
-  for (let attempt = 0; attempt < 30 && !desired; attempt++) {
-    const response = await fetch(`${backendUrl}/internal/projects/${projectId}/deployments`, {
-      headers: { "x-devver-secret": secret },
-    }).catch(() => undefined);
-    if (response?.ok) desired = (await response.json()) as typeof desired;
-    else await Bun.sleep(10_000);
+/** The service's desired deployments, once both the backend and the git pod answer. */
+async function desiredDeployments(): Promise<({ id: string } & Deployment)[] | undefined> {
+  const { backendUrl, gitUrl, projectId, secret, service } = config;
+  for (let attempt = 0; attempt < 30; attempt++) {
+    const git = await fetch(`${gitUrl}/health`, { signal: AbortSignal.timeout(5000) }).catch(() => undefined);
+    const response = git?.ok
+      ? await fetch(`${backendUrl}/internal/projects/${projectId}/services/${service}/deployments`, {
+          headers: { "x-devver-secret": secret! },
+          signal: AbortSignal.timeout(30_000),
+        }).catch(() => undefined)
+      : undefined;
+    if (response?.ok) return (await response.json()) as ({ id: string } & Deployment)[];
+    await Bun.sleep(10_000);
   }
-  if (!desired) return console.error("reconcile: backend unreachable, keeping local state");
+  return undefined;
+}
+
+export async function reconcile(): Promise<void> {
+  if (!config.backendUrl) return;
+  const desired = await desiredDeployments();
+  if (!desired) return console.error("reconcile: backend or git pod unreachable, keeping local state");
 
   const ids = new Set(desired.map((d) => d.id));
   for (const r of store.all().filter((r) => !ids.has(r.id))) await remove(r.id);
