@@ -4,6 +4,7 @@ import { config } from "./config";
 import * as deployments from "./deploy";
 import { toApiError } from "./errors";
 import { archive, createRepo, firstParentHistory, mergeCommits, nearestDeployed } from "./git";
+import { metrics } from "./metrics";
 import * as pm2 from "./pm2";
 import { store } from "./store";
 
@@ -56,6 +57,8 @@ export const serviceRoutes = new Elysia()
       phaseStream(`deploy ${params.id}`, (emit) => deployments.deploy(params.id, body, emit)),
     { params: idParams, body: Deployment },
   )
+  // Without the secret, for Prometheus; nginx does not serve it.
+  .get("/metrics", () => new Response(metrics(), { headers: { "content-type": "text/plain; version=0.0.4" } }))
   .get("/deployments", () => deployments.list())
   .delete(
     "/deployments/:id",

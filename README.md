@@ -67,7 +67,8 @@ Git pod:
 | `POST` | `/repos/:name/merge` | `{ commit }`, or 409 `MERGE_CONFLICT` / `UNRELATED_HISTORIES` |
 | `GET` | `/repos/:name/archive/:commit` | `application/x-tar`, the commit's files |
 
-`GET /health` answers on both, without auth.
+`GET /health` answers on both, without auth. So does `GET /metrics` on a service pod, for Prometheus:
+memory, CPU and state of each deployment, the agent's own share, the disk used, and which branch URLs are up.
 
 ```ts
 PUT body = { repo, ref /* full commit */, host, aliases?, service: { root?, install?, build?, start?, worker? }, env? }
