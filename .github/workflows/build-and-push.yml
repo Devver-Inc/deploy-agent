@@ -7,8 +7,6 @@ on:
     tags:
       - "v*"
   pull_request:
-    branches:
-      - main
 
 jobs:
   quality:
@@ -30,6 +28,10 @@ jobs:
       - name: Typecheck
         working-directory: agent
         run: bun run typecheck
+
+      - name: Test
+        working-directory: agent
+        run: bun test
 
   build-and-push:
     needs: quality

@@ -101,7 +101,10 @@ RUN chown -R git:git /app/repos \
 
 # root runs git only against the bare repos (never inside a release directory).
 # --system: the client chart mounts a volume over /root, hiding ~/.gitconfig.
-RUN git config --system --add safe.directory '/app/repos/*'
+# pruneExpire: a deployed commit must survive a force push, and a merge commit is on no branch.
+# shortcut: force-pushed commits are never freed, prune them once a git volume fills up.
+RUN git config --system --add safe.directory '/app/repos/*' \
+    && git config --system gc.pruneExpire never
 
 COPY nginx.conf /etc/nginx/nginx.conf
 COPY sshd_config /etc/ssh/sshd_config

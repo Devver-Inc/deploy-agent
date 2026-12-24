@@ -1,9 +1,18 @@
+import { memoryNearLimit } from "./memory";
+
 export interface RunResult {
   ok: boolean;
   code: number;
   stdout: string;
   stderr: string;
+  timedOut?: boolean;
 }
+
+const RUN_TIMEOUT_MS = 10 * 60_000;
+const USER_COMMAND_TIMEOUT_MS = 20 * 60_000;
+const USER_OUTPUT_LIMIT = 64 * 1024;
+// A daemon left behind by a command may keep its output open forever.
+const OUTPUT_GRACE_MS = 2000;
 
 // User code (install/build/start) never inherits the agent's env: DEVVER_SECRET lives there.
 export function userEnv(
@@ -18,22 +27,54 @@ export function userEnv(
   };
 }
 
-export async function run(
-  argv: string[],
-  opts: { cwd?: string; env?: Record<string, string>; user?: string } = {},
-): Promise<RunResult> {
+async function collect(stream: ReadableStream<Uint8Array>, limit: number, save: (text: string) => void) {
+  const decoder = new TextDecoder();
+  let text = "";
+  for await (const chunk of stream) {
+    text += decoder.decode(chunk, { stream: true });
+    if (text.length > limit * 2) text = text.slice(-limit);
+    save(text);
+  }
+}
+
+interface RunOptions {
+  cwd?: string;
+  env?: Record<string, string>;
+  user?: string;
+  timeoutMs?: number;
+  /** Keeps only the end of the output. */
+  outputLimit?: number;
+  onSpawn?: (pid: number) => void;
+}
+
+export async function run(argv: string[], opts: RunOptions = {}): Promise<RunResult> {
   const cmd = opts.user ? ["su-exec", opts.user, ...argv] : argv;
   const env = opts.user ? userEnv(opts.env) : (opts.env ?? process.env);
+  const { timeoutMs = RUN_TIMEOUT_MS, outputLimit = Infinity } = opts;
+  let timer: Timer | undefined;
   try {
     const proc = Bun.spawn(cmd, { cwd: opts.cwd, env, stdout: "pipe", stderr: "pipe" });
-    const [stdout, stderr, code] = await Promise.all([
-      new Response(proc.stdout).text(),
-      new Response(proc.stderr).text(),
-      proc.exited,
-    ]);
+    opts.onSpawn?.(proc.pid);
+    let stdout = "";
+    let stderr = "";
+    const output = Promise.all([
+      collect(proc.stdout, outputLimit, (text) => (stdout = text)),
+      collect(proc.stderr, outputLimit, (text) => (stderr = text)),
+    ]).catch(() => {});
+    const timeout = new Promise<undefined>((resolve) => {
+      timer = setTimeout(() => resolve(undefined), timeoutMs);
+    });
+    const code = await Promise.race([proc.exited, timeout]);
+    if (code === undefined) {
+      proc.kill("SIGKILL");
+      return { ok: false, code: 124, stdout, stderr: `${stderr}\n${argv[0]} timed out`, timedOut: true };
+    }
+    await Promise.race([output, Bun.sleep(OUTPUT_GRACE_MS)]);
     return { ok: code === 0, code, stdout, stderr };
   } catch (error) {
     return { ok: false, code: 127, stdout: "", stderr: String(error) };
+  } finally {
+    clearTimeout(timer);
   }
 }
 
@@ -45,10 +86,39 @@ export async function runOrThrow(argv: string[], cwd?: string): Promise<string> 
   return result.stdout;
 }
 
-export function runUserCommand(
+/** `outOfMemory`: the command was killed because the pod was about to reach its memory limit. */
+export async function runUserCommand(
   command: string,
   cwd: string,
   env: Record<string, string>,
-): Promise<RunResult> {
-  return run(["/bin/sh", "-c", command], { cwd, env, user: "deploy" });
+  timeoutMs = USER_COMMAND_TIMEOUT_MS,
+): Promise<RunResult & { outOfMemory: boolean }> {
+  let outOfMemory = false;
+  let timer: Timer | undefined;
+  let killGroup = () => false;
+  // setsid: the command leads its own process group, so its children are killed with it.
+  const result = await run(["setsid", "/bin/sh", "-c", command], {
+    cwd,
+    env,
+    user: "deploy",
+    timeoutMs,
+    outputLimit: USER_OUTPUT_LIMIT,
+    onSpawn: (pid) => {
+      killGroup = () => {
+        try {
+          return process.kill(-pid, "SIGKILL");
+        } catch {
+          // Not a group leader yet, or already gone.
+          return false;
+        }
+      };
+      timer = setInterval(() => {
+        if (memoryNearLimit() && killGroup()) outOfMemory = true;
+      }, 50);
+    },
+  });
+  clearInterval(timer);
+  // What it left in the background, or everything after a timeout.
+  killGroup();
+  return { ...result, outOfMemory };
 }

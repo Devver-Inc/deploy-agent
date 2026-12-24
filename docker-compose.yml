@@ -1,21 +1,34 @@
+# One git pod and one service pod, as in a project's namespace.
+x-agent: &agent
+  image: ghcr.io/devver-inc/deploy-agent:${DEPLOY_AGENT_VERSION:-edge}
+  environment: &env
+    DEVVER_SECRET:
+    DEVVER_PROJECT_ID:
+    DEVVER_ORGANIZATION_ID:
+    DEVVER_BACKEND_URL:
+    DEVVER_PREVIEW_DOMAIN:
+    DEVVER_WIDGET_URL:
+
 services:
   deploy-agent:
-    image: ghcr.io/devver-inc/deploy-agent:${DEPLOY_AGENT_VERSION:-v0.1.0}
-    container_name: deploy-agent
+    <<: *agent
+    environment:
+      <<: *env
+      DEVVER_GIT_GATEWAY_PUBLIC_KEY:
+    volumes:
+      - git:/app
+
+  agent-web:
+    <<: *agent
     ports:
       - "3080:80"
-    volumes:
-      - devver-app:/app
-      # Caches stay on devver-app: separate volumes break bun's hardlinks (5x slower install).
     environment:
-      - DEVVER_SECRET
-      - DEVVER_PROJECT_ID
-      - DEVVER_ORGANIZATION_ID
-      - DEVVER_BACKEND_URL
-      - DEVVER_GIT_GATEWAY_PUBLIC_KEY
-      - DEVVER_PREVIEW_DOMAIN
-      - NODE_ENV
-      - DEVVER_WIDGET_URL
+      <<: *env
+      DEVVER_SERVICE_NAME: web
+    # Caches stay on the same volume: separate ones break the hardlinks (5x slower install).
+    volumes:
+      - web:/app
 
 volumes:
-  devver-app:
+  git:
+  web:

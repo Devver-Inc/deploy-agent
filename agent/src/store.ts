@@ -13,7 +13,10 @@ export interface Release {
   aliases?: string[];
   service: ServiceSpec;
   release: string;
+  /** 0: no route, because it is a worker or its process is not running. */
   port: number;
+  /** By the user: it stays stopped when the pod restarts. */
+  stopped?: boolean;
   lockHash?: string;
   envHash?: string;
   startedAt: string;
