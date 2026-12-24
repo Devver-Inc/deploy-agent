@@ -21,7 +21,9 @@ export function routesMap(routes: { host: string; port: number }[]): string {
 /** Each deployment's host and aliases, on its port; nginx refuses a host listed twice, so the last one wins. */
 export function routeList(releases: { host: string; aliases?: string[]; port: number }[]): { host: string; port: number }[] {
   const routes = new Map<string, number>();
-  for (const r of releases) for (const host of [r.host, ...(r.aliases ?? [])]) routes.set(host, r.port);
+  for (const r of releases) {
+    if (r.port) for (const host of [r.host, ...(r.aliases ?? [])]) routes.set(host, r.port);
+  }
   return [...routes].map(([host, port]) => ({ host, port }));
 }
 

@@ -1,16 +1,19 @@
 import { expect, test } from "bun:test";
-import { linkSync, mkdirSync, mkdtempSync, readdirSync, writeFileSync } from "fs";
+import { linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
+import { prunePackageCaches } from "./caches";
 import { COMMIT_PATTERN, HOST_PATTERN, ID_PATTERN } from "./contract";
 import { envHash, lockHash, pruneShared } from "./deploy";
 import { routeList, routesMap, widgetConf } from "./nginx";
 import { nearestDeployed } from "./git";
+import { CpuCounter, render, samples } from "./metrics";
 import { lockEntries, pruneStore, seedScript } from "./npm-store";
 import { withRelease } from "./store";
-import { wrapperScript } from "./pm2";
+import { trimLogs, wrapperScript } from "./pm2";
 import { run, userEnv } from "./utils/exec";
-import { isNearLimit } from "./utils/memory";
+import { heaviest, isNearLimit } from "./utils/memory";
+import { withDeadline } from "./utils/poll-until";
 import { resolvePathWithin } from "./utils/validation";
 import { resolveRuntime } from "./runtime";
 
@@ -181,4 +184,87 @@ test("a build is stopped near the pod's limit, page cache excluded", () => {
   // shmem counts in `file` but cannot be taken back.
   expect(isNearLimit("1000", "990", stat(500, 500))).toBe(true);
   expect(isNearLimit("max", "990", stat(0))).toBe(false);
+});
+
+test("a stopped deployment and a worker have no route", () => {
+  expect(routeList([{ host: "a.x", aliases: ["main.x"], port: 0 }, { host: "b.x", port: 4001 }])).toEqual([
+    { host: "b.x", port: 4001 },
+  ]);
+});
+
+test("a command that never ends is killed, and its output is capped", async () => {
+  const stuck = await run(["sh", "-c", "echo before; exec sleep 30"], { timeoutMs: 200 });
+  expect([stuck.ok, stuck.timedOut, stuck.stdout]).toEqual([false, true, "before\n"]);
+  const loud = await run(["sh", "-c", "yes | head -c 3000000; echo end"], { outputLimit: 1000 });
+  expect(loud.ok && loud.stdout.length <= 2000 && loud.stdout.endsWith("end\n")).toBe(true);
+});
+
+test("a command that ends is not held by a process it leaves behind", async () => {
+  const started = Date.now();
+  expect((await run(["sh", "-c", "sleep 30 & echo ok"])).stdout).toBe("ok\n");
+  expect(Date.now() - started).toBeLessThan(4000);
+});
+
+test("work that never settles fails at its deadline", async () => {
+  await expect(withDeadline(new Promise(() => {}), 20, "late")).rejects.toThrow("late");
+  expect(await withDeadline(Promise.resolve(1), 1000, "late")).toBe(1);
+});
+
+const proc = (pid: number, parent: number, memory: number, cpuSeconds = 0, uid = 10001) => ({
+  pid, parent, memory, cpuSeconds, uid, startedAt: 1000 + pid,
+});
+
+test("the app to restart is the heaviest with its children", () => {
+  const roots = new Map([["small", 10], ["big", 20]]);
+  const all = [proc(10, 1, 50), proc(20, 1, 1), proc(21, 20, 1), proc(22, 21, 90), proc(99, 1, 500)];
+  expect(heaviest(roots, all)).toEqual({ name: "big", pids: [20, 21, 22] });
+  expect(heaviest(new Map(), [])).toBeUndefined();
+});
+
+test("metrics split the pod by deployment, ours apart, and a counter never goes down", () => {
+  const release = (id: string, more = {}) => ({
+    id, repo: "r", ref: "c", commit: "c", host: `${id}.x`, service: {}, release: `${id}.1`, port: 1, startedAt: "", ...more,
+  });
+  const releases = [
+    release("d1", { aliases: ["main.x"] }),
+    release("dead", { aliases: ["feat.x"] }),
+    release("off", { aliases: ["old.x"], stopped: true }),
+  ];
+  const pids = new Map([["d1.1", 10], ["nginx", 5]]);
+  const counter = new CpuCounter();
+  const at = (all: ReturnType<typeof proc>[]) => render(samples(releases, pids, all, counter)).split("\n");
+  const first = at([proc(5, 1, 7, 1, 0), proc(10, 1, 100, 2), proc(11, 10, 50, 3)]);
+  expect(first).toContain("devver_agent_memory_bytes 7");
+  expect(first).toContain('devver_deployment_memory_bytes{deployment="d1"} 150');
+  expect(first).toContain('devver_deployment_cpu_seconds_total{deployment="d1"} 5');
+  expect(first).toContain('devver_branch_up{host="main.x"} 1');
+  expect(first).toContain('devver_branch_up{host="feat.x"} 0');
+  expect(first).toContain('devver_branch_stopped{host="old.x"} 1');
+  expect(first.join()).not.toContain('"off"');
+  const second = at([proc(5, 1, 7, 1, 0), proc(10, 1, 100, 4)]);
+  expect(second).toContain('devver_deployment_cpu_seconds_total{deployment="d1"} 7');
+});
+
+test("a big log keeps its last lines", () => {
+  const dir = mkdtempSync(join(tmpdir(), "logs-"));
+  writeFileSync(join(dir, "big.log"), "line one\nline two\nline three\n");
+  writeFileSync(join(dir, "small.log"), "short\n");
+  trimLogs(dir, 20, 15);
+  expect(readFileSync(join(dir, "big.log"), "utf8")).toBe("line three\n");
+  expect(readFileSync(join(dir, "small.log"), "utf8")).toBe("short\n");
+});
+
+test("package caches above the limit are emptied, never during an install", async () => {
+  const root = mkdtempSync(join(tmpdir(), "caches-"));
+  for (const name of ["npm", "node_modules"]) {
+    mkdirSync(join(root, name));
+    writeFileSync(join(root, name, "file"), "x".repeat(100_000));
+  }
+  await prunePackageCaches(() => false, root, 10);
+  await prunePackageCaches(() => true, root, 10_000);
+  expect(readdirSync(join(root, "npm"))).toEqual(["file"]);
+  await prunePackageCaches(() => true, root, 10);
+  expect(readdirSync(root).sort()).toEqual(["node_modules", "npm"]);
+  expect(readdirSync(join(root, "npm"))).toEqual([]);
+  expect(readdirSync(join(root, "node_modules"))).toEqual(["file"]);
 });

@@ -55,7 +55,7 @@ Service pod:
 | `PUT` | `/deployments/:id` | `text/event-stream`: `phase`… then `done` (status) or `failed` (error) |
 | `GET` | `/deployments` | `DeploymentStatus[]` |
 | `DELETE` | `/deployments/:id` | 204 |
-| `POST` | `/deployments/:id/{restart,stop,start}` | 204 |
+| `POST` | `/deployments/:id/{restart,stop}` | 204; to start again, `PUT` the same deployment |
 | `GET` | `/deployments/:id/logs?tail=200` | `text/plain` |
 
 Git pod:
@@ -67,15 +67,16 @@ Git pod:
 | `POST` | `/repos/:name/merge` | `{ commit }`, or 409 `MERGE_CONFLICT` / `UNRELATED_HISTORIES` |
 | `GET` | `/repos/:name/archive/:commit` | `application/x-tar`, the commit's files |
 
-`GET /health` answers on both, without auth.
+`GET /health` answers on both, without auth. So does `GET /metrics` on a service pod, for Prometheus:
+memory, CPU and state of each deployment, the agent's own share, the disk used, and which branch URLs are up.
 
 ```ts
-PUT body = { repo, ref /* full commit */, host, aliases?, service: { root?, install?, build?, start? }, env? }
+PUT body = { repo, ref /* full commit */, host, aliases?, service: { root?, install?, build?, start?, worker? }, env? }
 DeploymentStatus = { id, repo, ref, commit, host, status: "running" | "stopped" | "failed", startedAt }
 ```
 
-The same `id` with the same commit, host and service is a no-op, so the backend can resend
-everything safely. Push URL: `ssh://<projectId>@<git host>/app/repos/<repo>.git`.
+The same `id` with the same commit, host, service and env is a no-op, so the backend can resend
+everything safely. If its process is gone, the build on the volume is started again. Push URL: `ssh://<projectId>@<git host>/app/repos/<repo>.git`.
 
 ## How a deploy runs
 
@@ -84,7 +85,8 @@ everything safely. Push URL: `ssh://<projectId>@<git host>/app/repos/<repo>.git`
 2. **install:** skipped when the lockfiles hash equals the running release's: `node_modules` is
    hardlinked (`cp -al`) from it. Otherwise the runtime's install runs (caches on the same volume).
 3. **build:** `.next/cache` and `node_modules/.vite` are hardlinked from the previous release first.
-4. **start:** PM2 starts the app on a new free port; it must answer on `$PORT` within 60 s.
+4. **start:** PM2 starts the app on a new free port; any HTTP answer on `$PORT` within 60 s will do.
+   A `worker` has no route: it must run for 5 s without a restart.
 5. **route:** `routes.map` is rewritten, nginx reloads, the old process and directory are deleted.
 
 A failure before the swap deletes only the new release; the old one keeps serving. Releases are
@@ -92,7 +94,10 @@ never moved. A Node app sent without `build`/`start` runs its `dev` script.
 
 A push only stores the code: deploys happen when the CLI asks the backend. On boot a service pod waits for
 the git pod and asks the backend for its desired deployments
-(`GET /internal/projects/:projectId/services/:service/deployments`), then applies them.
+(`GET /internal/projects/:projectId/services/:service/deployments`), then applies them, the latest first. Stopped ones stay stopped.
+
+Install and build stop after 20 minutes each, or when the pod is about to run out of memory. When a running
+app fills the memory, only that app is restarted. Logs are trimmed at 20 MB, package caches at 1.5 GB.
 
 ## Container layout
 

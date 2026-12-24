@@ -3,6 +3,7 @@ import { existsSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSyn
 import { createServer, type AddressInfo } from "net";
 import { dirname, join } from "path";
 import type { Deployment, DeploymentStatus, Phase, ServiceSpec } from "./contract";
+import { prunePackageCaches } from "./caches";
 import { config } from "./config";
 import { AgentError, toApiError } from "./errors";
 import { syncRoutes } from "./nginx";
@@ -13,7 +14,7 @@ import { addRelease, releaseDir, removeRelease } from "./release";
 import { store, type Release } from "./store";
 import { KeyedAsyncMutex } from "./utils/async-mutex";
 import { run, runUserCommand } from "./utils/exec";
-import { memoryNearLimit } from "./utils/memory";
+import { heaviest, memoryNearLimit, processes } from "./utils/memory";
 import { pollUntil } from "./utils/poll-until";
 import { resolvePathWithin } from "./utils/validation";
 
@@ -79,12 +80,12 @@ function statusOf(r: Release, procs: Map<string, pm2.Pm2Status>): DeploymentStat
   const proc = procs.get(r.release);
   return {
     id: r.id, repo: r.repo, ref: r.ref, commit: r.commit, host: r.host, startedAt: r.startedAt,
-    status: proc === "online" ? "running" : proc === "stopped" ? "stopped" : "failed",
+    status: r.stopped ? "stopped" : proc === "online" ? "running" : "failed",
   };
 }
 
 async function freePort(): Promise<number> {
-  return new Promise((resolve, reject) => {
+  const port = await new Promise<number>((resolve, reject) => {
     const server = createServer();
     server.once("error", reject);
     server.listen(0, "127.0.0.1", () => {
@@ -92,6 +93,8 @@ async function freePort(): Promise<number> {
       server.close(() => resolve(port));
     });
   });
+  // A crashed deployment keeps its port: its URL must not show another app.
+  return store.all().some((r) => r.port === port) ? freePort() : port;
 }
 
 async function cpInto(flags: string, from: string, to: string): Promise<void> {
@@ -125,6 +128,8 @@ function sharedNodeModules(
 
     const seeded = useNpmStore && (await npmStore.seed(servicePath)) > 0;
     await install(seeded ? NPM_INSTALL_ON_SEED : undefined);
+    // A custom install command may need none.
+    if (!existsSync(join(servicePath, "node_modules"))) return;
     if (useNpmStore) await npmStore.ingest(servicePath);
     const tmp = `${shared}.tmp-${Date.now().toString(36)}`;
     await cpInto("-al", join(servicePath, "node_modules"), tmp);
@@ -220,24 +225,38 @@ async function userStep(code: string, command: string, cwd: string, env: Record<
   if (!result.ok) {
     const logs = `$ ${command}\n${result.stdout}${result.stderr}`.slice(-20_000);
     if (result.outOfMemory) throw outOfMemory(`'${command}'`, logs);
-    throw new AgentError(422, code, `'${command}' exited with code ${result.code}.`, logs);
+    const reason = result.timedOut ? "was stopped: it took more than 20 minutes" : `exited with code ${result.code}`;
+    throw new AgentError(422, code, `'${command}' ${reason}.`, logs);
   }
 }
 
-async function waitHealthy(name: string, port: number, timeoutMs = 60_000): Promise<void> {
+async function assertRunning(name: string): Promise<void> {
+  if (memoryNearLimit()) throw outOfMemory("The app", await pm2.logs(name, 50));
+  if ((await pm2.list()).get(name) === "errored") throw new Error("The process crashed.");
+}
+
+const WORKER_CHECK_MS = 5000;
+
+async function waitStarted(name: string, port: number, worker = false, timeoutMs = 60_000): Promise<void> {
   try {
+    if (worker) {
+      await Bun.sleep(WORKER_CHECK_MS);
+      await assertRunning(name);
+      if (await pm2.restarts(name)) throw new Error("The process stopped right after its start.");
+      return;
+    }
     await pollUntil(
       async () => {
-        if (memoryNearLimit()) throw outOfMemory("The app", await pm2.logs(name, 50));
-        if ((await pm2.list()).get(name) === "errored") throw new Error("The process crashed.");
+        await assertRunning(name);
+        // Any answer will do: an API may have nothing on `/`, or an error.
         const response = await fetch(`http://127.0.0.1:${port}/`, {
           redirect: "manual",
           signal: AbortSignal.timeout(1000),
         }).catch(() => undefined);
-        return !!response && response.status < 500;
+        return !!response;
       },
       timeoutMs,
-      `The app did not answer on port ${port} within ${timeoutMs / 1000}s. It must listen on process.env.PORT.`,
+      `The app did not answer on port ${port} within ${timeoutMs / 1000}s. It must listen on process.env.PORT. Without an HTTP server, send service.worker: true.`,
       250,
     );
   } catch (error) {
@@ -247,53 +266,114 @@ async function waitHealthy(name: string, port: number, timeoutMs = 60_000): Prom
   }
 }
 
+function planService(servicePath: string, spec: Deployment) {
+  const runtime = resolveRuntime(servicePath);
+  const service = { ...spec.service };
+  const dev = !!runtime?.devCommand && !service.build && !service.start;
+  if (dev) service.start = runtime!.devCommand;
+  service.install ??= runtime?.installCommand;
+  service.start ??= runtime?.startCommand;
+  if (!service.start) {
+    throw new AgentError(
+      422,
+      "NO_START_COMMAND",
+      `${runtime ? `Detected '${runtime.id}', but no` : "No"} start command. Send service.start or add a Procfile 'web:' line.`,
+    );
+  }
+  const env = (stage: "install" | "build" | "run") => ({
+    ...runtime?.environment(servicePath, stage === "run" && dev ? "dev" : stage),
+    ...spec.env,
+  });
+  return { runtime, service, start: service.start, env };
+}
+
+/** Starts a built release and returns the port to route, 0 for a worker. */
+async function launch(
+  release: string,
+  servicePath: string,
+  spec: Deployment,
+  { runtime, start, env }: ReturnType<typeof planService>,
+): Promise<number> {
+  const port = await freePort();
+  await pm2.start(release, runtime?.prepareStart(start, port, servicePath) ?? start, servicePath, {
+    ...env("run"),
+    PORT: String(port),
+    HOST: "0.0.0.0",
+    // Vite rejects unknown Host headers (allowedHosts) unless told about the preview host.
+    __VITE_ADDITIONAL_SERVER_ALLOWED_HOSTS: spec.host,
+  });
+  await waitStarted(release, port, spec.service.worker);
+  return spec.service.worker ? 0 : port;
+}
+
+const expectRoute = (host: string, port: number) => (port ? { host, port } : undefined);
+
+/** Starts the release already on the volume, without installing or building; false when it cannot. */
+async function resume(current: Release, spec: Deployment): Promise<boolean> {
+  if (!existsSync(releaseDir(current.id, current.release))) return false;
+  await pm2.forget(current.release);
+  try {
+    const servicePath = servicePathOf(current);
+    const port = await launch(current.release, servicePath, spec, planService(servicePath, spec));
+    store.set({ ...current, aliases: spec.aliases ?? [], port, stopped: false, startedAt: new Date().toISOString() });
+    await syncRoutes(expectRoute(spec.host, port));
+    return true;
+  } catch (error) {
+    await pm2.forget(current.release);
+    store.set({ ...current, port: 0 });
+    // A new build would need even more memory.
+    if (error instanceof AgentError && error.code === "OUT_OF_MEMORY") throw error;
+    console.error(`${current.id} does not start again, building it: ${toApiError(error).message}`);
+    return false;
+  }
+}
+
+let deploying = 0;
+
 export function deploy(id: string, spec: Deployment, emit: Emit = () => {}) {
-  return lock.run(id, () => deployLocked(id, spec, emit));
+  return lock.run(id, async () => {
+    deploying++;
+    try {
+      return await deployLocked(id, spec, emit);
+    } finally {
+      deploying--;
+      void prunePackageCaches(() => deploying === 0).catch((error) => console.error("package caches:", String(error)));
+    }
+  });
 }
 
 async function deployLocked(id: string, spec: Deployment, emit: Emit): Promise<DeploymentStatus> {
-  const current = store.get(id);
-  if (current && sameDeployment(current, spec)) {
-    const procs = await pm2.list();
-    if (procs.get(current.release) === "online") {
-      if (JSON.stringify(current.aliases ?? []) !== JSON.stringify(spec.aliases ?? [])) {
-        store.set({ ...current, aliases: spec.aliases ?? [] });
-        await syncRoutes();
-      }
-      return statusOf(store.get(id)!, procs);
-    }
-  }
-
   let clock = Date.now();
   const phase = (p: Phase) => {
     emit(p, Date.now() - clock);
     clock = Date.now();
   };
 
+  const current = store.get(id);
+  if (current && sameDeployment(current, spec)) {
+    const procs = await pm2.list();
+    if (!current.stopped && procs.get(current.release) === "online") {
+      if (JSON.stringify(current.aliases ?? []) !== JSON.stringify(spec.aliases ?? [])) {
+        store.set({ ...current, aliases: spec.aliases ?? [] });
+        await syncRoutes();
+      }
+      return statusOf(store.get(id)!, procs);
+    }
+    if (await resume(current, spec)) {
+      phase("start");
+      return statusOf(store.get(id)!, await pm2.list());
+    }
+  }
+
   const release = `${id}.${Date.now().toString(36)}`;
-  const dir = await addRelease(spec.repo, id, release, spec.ref);
   let pinned: string | undefined;
   try {
+    const dir = await addRelease(spec.repo, id, release, spec.ref);
     const servicePath = serviceDir(dir, spec.service.root);
-    const runtime = resolveRuntime(servicePath);
-    const service = { ...spec.service };
-    const dev = !!runtime?.devCommand && !service.build && !service.start;
-    if (dev) service.start = runtime!.devCommand;
-    service.install ??= runtime?.installCommand;
-    service.start ??= runtime?.startCommand;
-    if (!service.start) {
-      throw new AgentError(
-        422,
-        "NO_START_COMMAND",
-        `${runtime ? `Detected '${runtime.id}', but no` : "No"} start command. Send service.start or add a Procfile 'web:' line.`,
-      );
-    }
+    const plan = planService(servicePath, spec);
+    const { runtime, service, env } = plan;
     phase("checkout");
 
-    const env = (stage: "install" | "build" | "run" | "dev") => ({
-      ...runtime?.environment(servicePath, stage),
-      ...spec.env,
-    });
     const hash = lockHash(servicePath, spec.service.root);
     pinned = hash;
     inFlight.push(hash);
@@ -309,16 +389,7 @@ async function deployLocked(id: string, spec: Deployment, emit: Emit): Promise<D
     }
     phase("build");
 
-    const port = await freePort();
-    const command = runtime?.prepareStart(service.start, port, servicePath) ?? service.start;
-    await pm2.start(release, command, servicePath, {
-      ...env(dev ? "dev" : "run"),
-      PORT: String(port),
-      HOST: "0.0.0.0",
-      // Vite rejects unknown Host headers (allowedHosts) unless told about the preview host.
-      __VITE_ADDITIONAL_SERVER_ALLOWED_HOSTS: spec.host,
-    });
-    await waitHealthy(release, port);
+    const port = await launch(release, servicePath, spec, plan);
     phase("start");
 
     store.set({
@@ -326,7 +397,7 @@ async function deployLocked(id: string, spec: Deployment, emit: Emit): Promise<D
       release, port, lockHash: hash, envHash: envHash(spec.env), startedAt: new Date().toISOString(),
     });
     try {
-      await syncRoutes({ host: spec.host, port });
+      await syncRoutes(expectRoute(spec.host, port));
     } catch (error) {
       if (current) store.set(current);
       else store.delete(id);
@@ -337,6 +408,7 @@ async function deployLocked(id: string, spec: Deployment, emit: Emit): Promise<D
   } catch (error) {
     await pm2.remove(release);
     removeRelease(id, release);
+    if (!current) rmSync(join(config.paths.deployments, id), { recursive: true, force: true });
     throw error;
   } finally {
     if (pinned) inFlight.splice(inFlight.indexOf(pinned), 1);
@@ -348,6 +420,54 @@ async function deployLocked(id: string, spec: Deployment, emit: Emit): Promise<D
   }
   pruneUnused();
   return statusOf(store.get(id)!, await pm2.list());
+}
+
+export function stop(id: string): Promise<void> {
+  return lock.run(id, async () => {
+    const current = find(id);
+    await pm2.forget(current.release);
+    store.set({ ...current, port: 0, stopped: true });
+    await syncRoutes();
+  });
+}
+
+export function restart(id: string): Promise<void> {
+  return lock.run(id, async () => {
+    const { release } = find(id);
+    if (!(await pm2.list()).has(release)) {
+      throw new AgentError(409, "NOT_RUNNING", `Deployment ${id} is not running: start it.`);
+    }
+    await pm2.restart(release);
+  });
+}
+
+/** After a pod restart no process runs: its old port may now belong to another deployment. */
+export async function forgetDeadPorts(): Promise<void> {
+  const procs = await pm2.list();
+  for (const r of store.all()) {
+    if (r.port && procs.get(r.release) !== "online") store.set({ ...r, port: 0 });
+  }
+}
+
+const GUARD_PAUSE_MS = 2000;
+let nextGuard = 0;
+
+/** A running app that keeps growing is killed alone, before Kubernetes kills the pod with every other one. */
+export function guardMemory(): void {
+  // A deploy watches the memory itself, and is the one to give up.
+  if (deploying || Date.now() < nextGuard || !memoryNearLimit(0.95)) return;
+  nextGuard = Date.now() + GUARD_PAUSE_MS;
+  try {
+    const releases = new Set(store.all().map((r) => r.release));
+    const app = heaviest(new Map([...pm2.pids()].filter(([name]) => releases.has(name))), processes());
+    if (!app) return;
+    // PM2 starts it again.
+    for (const pid of app.pids) process.kill(pid, "SIGKILL");
+    console.error(`memory almost full: restarted ${app.name}`);
+    pm2.note(app.name, "restarted: the service had almost no memory left, and this deployment used the most");
+  } catch (error) {
+    console.error("memory guard:", String(error));
+  }
 }
 
 export function remove(id: string): Promise<void> {
@@ -374,8 +494,11 @@ export function find(id: string): Release {
   return release;
 }
 
-/** The service's desired deployments, once both the backend and the git pod answer. */
-async function desiredDeployments(): Promise<({ id: string } & Deployment)[] | undefined> {
+/** `preparing`: the backend does not know how its deploy ended, so it is kept only if it did succeed. */
+type Desired = Deployment & { id: string; stopped?: boolean; preparing?: boolean };
+
+/** The service's desired deployments, the latest first, once both the backend and the git pod answer. */
+async function desiredDeployments(): Promise<Desired[] | undefined> {
   const { backendUrl, gitUrl, projectId, secret, service } = config;
   for (let attempt = 0; attempt < 30; attempt++) {
     const git = await fetch(`${gitUrl}/health`, { signal: AbortSignal.timeout(5000) }).catch(() => undefined);
@@ -385,7 +508,7 @@ async function desiredDeployments(): Promise<({ id: string } & Deployment)[] | u
           signal: AbortSignal.timeout(30_000),
         }).catch(() => undefined)
       : undefined;
-    if (response?.ok) return (await response.json()) as ({ id: string } & Deployment)[];
+    if (response?.ok) return (await response.json()) as Desired[];
     await Bun.sleep(10_000);
   }
   return undefined;
@@ -400,7 +523,12 @@ export async function reconcile(): Promise<void> {
 
   const ids = new Set(desired.map((d) => d.id));
   for (const r of atBoot.filter((r) => !ids.has(r.id))) await remove(r.id);
-  for (const { id, ...spec } of desired) {
+  for (const { id, stopped, preparing, ...spec } of desired) {
+    if (preparing && !store.get(id)) continue;
+    if (stopped) {
+      if (store.get(id)) await stop(id);
+      continue;
+    }
     await deploy(id, spec).catch((error) =>
       console.error(`reconcile of ${id} failed: ${toApiError(error).message}`),
     );
