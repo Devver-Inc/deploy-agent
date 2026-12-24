@@ -381,11 +381,13 @@ async function desiredDeployments(): Promise<({ id: string } & Deployment)[] | u
 
 export async function reconcile(): Promise<void> {
   if (!config.backendUrl) return;
+  // Taken first: a deploy that ends during the wait is not in the backend's answer yet.
+  const atBoot = store.all();
   const desired = await desiredDeployments();
   if (!desired) return console.error("reconcile: backend or git pod unreachable, keeping local state");
 
   const ids = new Set(desired.map((d) => d.id));
-  for (const r of store.all().filter((r) => !ids.has(r.id))) await remove(r.id);
+  for (const r of atBoot.filter((r) => !ids.has(r.id))) await remove(r.id);
   for (const { id, ...spec } of desired) {
     await deploy(id, spec).catch((error) =>
       console.error(`reconcile of ${id} failed: ${toApiError(error).message}`),
