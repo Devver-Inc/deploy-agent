@@ -7,6 +7,7 @@ import { COMMIT_PATTERN, HOST_PATTERN, ID_PATTERN } from "./contract";
 import { envHash, lockHash, pruneShared } from "./deploy";
 import { routeList, routesMap, widgetConf } from "./nginx";
 import { nearestDeployed } from "./git";
+import { CpuCounter, render, samples } from "./metrics";
 import { lockEntries, pruneStore, seedScript } from "./npm-store";
 import { withRelease } from "./store";
 import { trimLogs, wrapperScript } from "./pm2";
@@ -209,16 +210,39 @@ test("work that never settles fails at its deadline", async () => {
   expect(await withDeadline(Promise.resolve(1), 1000, "late")).toBe(1);
 });
 
+const proc = (pid: number, parent: number, memory: number, cpuSeconds = 0, uid = 10001) => ({
+  pid, parent, memory, cpuSeconds, uid, startedAt: 1000 + pid,
+});
+
 test("the app to restart is the heaviest with its children", () => {
   const roots = new Map([["small", 10], ["big", 20]]);
-  expect(heaviest(roots, [
-    { pid: 10, parent: 1, memory: 50 },
-    { pid: 20, parent: 1, memory: 1 },
-    { pid: 21, parent: 20, memory: 1 },
-    { pid: 22, parent: 21, memory: 90 },
-    { pid: 99, parent: 1, memory: 500 },
-  ])).toEqual({ name: "big", pids: [20, 21, 22] });
+  const all = [proc(10, 1, 50), proc(20, 1, 1), proc(21, 20, 1), proc(22, 21, 90), proc(99, 1, 500)];
+  expect(heaviest(roots, all)).toEqual({ name: "big", pids: [20, 21, 22] });
   expect(heaviest(new Map(), [])).toBeUndefined();
+});
+
+test("metrics split the pod by deployment, ours apart, and a counter never goes down", () => {
+  const release = (id: string, more = {}) => ({
+    id, repo: "r", ref: "c", commit: "c", host: `${id}.x`, service: {}, release: `${id}.1`, port: 1, startedAt: "", ...more,
+  });
+  const releases = [
+    release("d1", { aliases: ["main.x"] }),
+    release("dead", { aliases: ["feat.x"] }),
+    release("off", { aliases: ["old.x"], stopped: true }),
+  ];
+  const pids = new Map([["d1.1", 10], ["nginx", 5]]);
+  const counter = new CpuCounter();
+  const at = (all: ReturnType<typeof proc>[]) => render(samples(releases, pids, all, counter)).split("\n");
+  const first = at([proc(5, 1, 7, 1, 0), proc(10, 1, 100, 2), proc(11, 10, 50, 3)]);
+  expect(first).toContain("devver_agent_memory_bytes 7");
+  expect(first).toContain('devver_deployment_memory_bytes{deployment="d1"} 150');
+  expect(first).toContain('devver_deployment_cpu_seconds_total{deployment="d1"} 5');
+  expect(first).toContain('devver_branch_up{host="main.x"} 1');
+  expect(first).toContain('devver_branch_up{host="feat.x"} 0');
+  expect(first).toContain('devver_branch_stopped{host="old.x"} 1');
+  expect(first.join()).not.toContain('"off"');
+  const second = at([proc(5, 1, 7, 1, 0), proc(10, 1, 100, 4)]);
+  expect(second).toContain('devver_deployment_cpu_seconds_total{deployment="d1"} 7');
 });
 
 test("a big log keeps its last lines", () => {
