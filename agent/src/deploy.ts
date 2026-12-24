@@ -13,6 +13,7 @@ import { addRelease, releaseDir, removeRelease } from "./release";
 import { store, type Release } from "./store";
 import { KeyedAsyncMutex } from "./utils/async-mutex";
 import { run, runUserCommand } from "./utils/exec";
+import { memoryNearLimit } from "./utils/memory";
 import { pollUntil } from "./utils/poll-until";
 import { resolvePathWithin } from "./utils/validation";
 
@@ -206,10 +207,19 @@ function serviceDir(dir: string, root: string | undefined): string {
   }
 }
 
+const outOfMemory = (what: string, logs: string) =>
+  new AgentError(
+    422,
+    "OUT_OF_MEMORY",
+    `${what} was stopped: the service has no memory left. Remove deployments you no longer need, or give the service a larger size.`,
+    logs,
+  );
+
 async function userStep(code: string, command: string, cwd: string, env: Record<string, string>) {
   const result = await runUserCommand(command, cwd, env);
   if (!result.ok) {
     const logs = `$ ${command}\n${result.stdout}${result.stderr}`.slice(-20_000);
+    if (result.outOfMemory) throw outOfMemory(`'${command}'`, logs);
     throw new AgentError(422, code, `'${command}' exited with code ${result.code}.`, logs);
   }
 }
@@ -218,6 +228,7 @@ async function waitHealthy(name: string, port: number, timeoutMs = 60_000): Prom
   try {
     await pollUntil(
       async () => {
+        if (memoryNearLimit()) throw outOfMemory("The app", await pm2.logs(name, 50));
         if ((await pm2.list()).get(name) === "errored") throw new Error("The process crashed.");
         const response = await fetch(`http://127.0.0.1:${port}/`, {
           redirect: "manual",
@@ -230,6 +241,7 @@ async function waitHealthy(name: string, port: number, timeoutMs = 60_000): Prom
       250,
     );
   } catch (error) {
+    if (error instanceof AgentError) throw error;
     const message = error instanceof Error ? error.message : String(error);
     throw new AgentError(422, "START_FAILED", message, await pm2.logs(name, 50));
   }

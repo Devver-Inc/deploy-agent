@@ -1,3 +1,5 @@
+import { memoryNearLimit } from "./memory";
+
 export interface RunResult {
   ok: boolean;
   code: number;
@@ -20,12 +22,13 @@ export function userEnv(
 
 export async function run(
   argv: string[],
-  opts: { cwd?: string; env?: Record<string, string>; user?: string } = {},
+  opts: { cwd?: string; env?: Record<string, string>; user?: string; onSpawn?: (pid: number) => void } = {},
 ): Promise<RunResult> {
   const cmd = opts.user ? ["su-exec", opts.user, ...argv] : argv;
   const env = opts.user ? userEnv(opts.env) : (opts.env ?? process.env);
   try {
     const proc = Bun.spawn(cmd, { cwd: opts.cwd, env, stdout: "pipe", stderr: "pipe" });
+    opts.onSpawn?.(proc.pid);
     const [stdout, stderr, code] = await Promise.all([
       new Response(proc.stdout).text(),
       new Response(proc.stderr).text(),
@@ -45,10 +48,31 @@ export async function runOrThrow(argv: string[], cwd?: string): Promise<string> 
   return result.stdout;
 }
 
-export function runUserCommand(
+/** `outOfMemory`: the command was killed because the pod was about to reach its memory limit. */
+export async function runUserCommand(
   command: string,
   cwd: string,
   env: Record<string, string>,
-): Promise<RunResult> {
-  return run(["/bin/sh", "-c", command], { cwd, env, user: "deploy" });
+): Promise<RunResult & { outOfMemory: boolean }> {
+  let outOfMemory = false;
+  let timer: Timer | undefined;
+  // setsid: the command leads its own process group, so its children are killed with it.
+  const result = await run(["setsid", "/bin/sh", "-c", command], {
+    cwd,
+    env,
+    user: "deploy",
+    onSpawn: (pid) => {
+      timer = setInterval(() => {
+        if (!memoryNearLimit()) return;
+        try {
+          process.kill(-pid, "SIGKILL");
+          outOfMemory = true;
+        } catch {
+          // Not a group leader yet, or already gone.
+        }
+      }, 50);
+    },
+  });
+  clearInterval(timer);
+  return { ...result, outOfMemory };
 }

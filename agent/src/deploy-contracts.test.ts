@@ -10,6 +10,7 @@ import { lockEntries, pruneStore, seedScript } from "./npm-store";
 import { withRelease } from "./store";
 import { wrapperScript } from "./pm2";
 import { run, userEnv } from "./utils/exec";
+import { isNearLimit } from "./utils/memory";
 import { resolvePathWithin } from "./utils/validation";
 import { resolveRuntime } from "./runtime";
 
@@ -171,4 +172,13 @@ test("a branch URL is served by the deployment that last took it, and only by it
   expect(routesMap(routeList(Object.values(all)))).toBe(
     "d1--p.preview.x 127.0.0.1:4001;\nd2--p.preview.x 127.0.0.1:4002;\nmain--api--p.preview.x 127.0.0.1:4002;\n",
   );
+});
+
+test("a build is stopped near the pod's limit, page cache excluded", () => {
+  const stat = (file: number, shmem = 0) => `anon 1\nfile ${file}\nshmem ${shmem}\nslab_reclaimable 0\n`;
+  expect(isNearLimit("1000", "990", stat(500))).toBe(false);
+  expect(isNearLimit("1000", "990", stat(50))).toBe(true);
+  // shmem counts in `file` but cannot be taken back.
+  expect(isNearLimit("1000", "990", stat(500, 500))).toBe(true);
+  expect(isNearLimit("max", "990", stat(0))).toBe(false);
 });
