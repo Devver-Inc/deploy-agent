@@ -9,6 +9,8 @@ import { routeList, routesMap, widgetConf } from "./nginx";
 import { nearestDeployed } from "./git";
 import { CpuCounter, render, samples } from "./metrics";
 import { lockEntries, pruneStore, seedScript } from "./npm-store";
+import { downloadWithRetry } from "./release";
+import { config } from "./config";
 import { withRelease } from "./store";
 import { trimLogs, wrapperScript } from "./pm2";
 import { run, userEnv } from "./utils/exec";
@@ -208,6 +210,30 @@ test("a command that ends is not held by a process it leaves behind", async () =
 test("work that never settles fails at its deadline", async () => {
   await expect(withDeadline(new Promise(() => {}), 20, "late")).rejects.toThrow("late");
   expect(await withDeadline(Promise.resolve(1), 1000, "late")).toBe(1);
+});
+
+test("a download that hangs is tried again, an error from the git pod is not", async () => {
+  let calls = 0;
+  const git = Bun.serve({
+    port: 0,
+    fetch(req) {
+      calls++;
+      if (req.url.endsWith("/missing")) return Response.json({ code: "REF_NOT_FOUND", message: "no" }, { status: 404 });
+      return calls === 1 ? new Promise<Response>(() => {}) : new Response("code");
+    },
+  });
+  const { gitUrl, secret } = config;
+  Object.assign(config, { gitUrl: `http://127.0.0.1:${git.port}`, secret: "s" });
+  try {
+    const dir = join(mkdtempSync(join(tmpdir(), "download-")), "release");
+    const tar = await downloadWithRetry("web", "abc", dir, [100, 5000]);
+    expect([readFileSync(tar, "utf8"), calls]).toEqual(["code", 2]);
+    await expect(downloadWithRetry("web", "missing", dir, [100, 5000])).rejects.toMatchObject({ code: "REF_NOT_FOUND" });
+    expect(calls).toBe(3);
+  } finally {
+    Object.assign(config, { gitUrl, secret });
+    git.stop(true);
+  }
 });
 
 const proc = (pid: number, parent: number, memory: number, cpuSeconds = 0, uid = 10001) => ({
