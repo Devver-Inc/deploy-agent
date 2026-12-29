@@ -299,8 +299,8 @@ async function launch(
     ...env("run"),
     PORT: String(port),
     HOST: "0.0.0.0",
-    // Vite rejects unknown Host headers (allowedHosts) unless told about the preview host.
-    __VITE_ADDITIONAL_SERVER_ALLOWED_HOSTS: spec.host,
+    // Vite rejects unknown Host headers. The whole domain: a branch URL can move here without a restart.
+    __VITE_ADDITIONAL_SERVER_ALLOWED_HOSTS: `.${config.previewDomain}`,
   });
   await waitStarted(release, port, spec.service.worker);
   return spec.service.worker ? 0 : port;
