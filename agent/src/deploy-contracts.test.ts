@@ -9,7 +9,7 @@ import { routeList, routesMap, widgetConf } from "./nginx";
 import { nearestDeployed } from "./git";
 import { CpuCounter, render, samples } from "./metrics";
 import { lockEntries, pruneStore, seedScript } from "./npm-store";
-import { downloadWithRetry } from "./release";
+import { download } from "./release";
 import { config } from "./config";
 import { withRelease } from "./store";
 import { trimLogs, wrapperScript } from "./pm2";
@@ -212,25 +212,33 @@ test("work that never settles fails at its deadline", async () => {
   expect(await withDeadline(Promise.resolve(1), 1000, "late")).toBe(1);
 });
 
-test("a download that hangs is tried again, an error from the git pod is not", async () => {
-  let calls = 0;
+test("a download ends even if memory is collected meanwhile, and fails if it is cut", async () => {
+  const half = new Uint8Array(60_000).fill(1);
   const git = Bun.serve({
     port: 0,
-    fetch(req) {
-      calls++;
-      if (req.url.endsWith("/missing")) return Response.json({ code: "REF_NOT_FOUND", message: "no" }, { status: 404 });
-      return calls === 1 ? new Promise<Response>(() => {}) : new Response("code");
-    },
+    fetch: (req) =>
+      new Response(
+        new ReadableStream({
+          async start(controller) {
+            controller.enqueue(half);
+            await Bun.sleep(60);
+            if (req.url.endsWith("/cut")) return controller.error(new Error("git archive failed"));
+            controller.enqueue(new Uint8Array(1024));
+            controller.close();
+          },
+        }),
+      ),
   });
   const { gitUrl, secret } = config;
   Object.assign(config, { gitUrl: `http://127.0.0.1:${git.port}`, secret: "s" });
+  const collect = setInterval(() => Bun.gc(true), 10);
   try {
-    const dir = join(mkdtempSync(join(tmpdir(), "download-")), "release");
-    const tar = await downloadWithRetry("web", "abc", dir, [100, 5000]);
-    expect([readFileSync(tar, "utf8"), calls]).toEqual(["code", 2]);
-    await expect(downloadWithRetry("web", "missing", dir, [100, 5000])).rejects.toMatchObject({ code: "REF_NOT_FOUND" });
-    expect(calls).toBe(3);
+    const tar = join(mkdtempSync(join(tmpdir(), "download-")), "code.tar");
+    await withDeadline(download("web", "abc", tar), 3000, "late");
+    expect(readFileSync(tar).length).toBe(61_024);
+    await expect(withDeadline(download("web", "cut", tar), 3000, "late")).rejects.toThrow("incomplete");
   } finally {
+    clearInterval(collect);
     Object.assign(config, { gitUrl, secret });
     git.stop(true);
   }
