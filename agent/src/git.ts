@@ -23,7 +23,7 @@ async function assertCommit(repo: string, commit: string): Promise<void> {
   if (!result.ok) throw new AgentError(404, "REF_NOT_FOUND", `'${commit}' was not pushed to '${repo}'.`);
 }
 
-/** The commit's files as a tar stream; it breaks off, instead of ending, if git fails midway. */
+/** The commit's files as a tar stream; without the end of a tar if git fails midway. */
 export async function archive(repo: string, commit: string): Promise<ReadableStream<Uint8Array>> {
   await assertCommit(repo, commit);
   const proc = Bun.spawn(["git", "-C", repoPath(repo), "archive", "--format=tar", commit], {
