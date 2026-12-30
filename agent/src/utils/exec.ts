@@ -27,6 +27,28 @@ export function userEnv(
   };
 }
 
+const CARRIED = "DEVVER_ENV_";
+
+/**
+ * `env` for a process that is root before it becomes the user's (su-exec, PM2): under its own name,
+ * a PATH, NODE_OPTIONS or LD_PRELOAD set by the user would run their code as root.
+ */
+export function carriedEnv(env: Record<string, string>): Record<string, string> {
+  const carried: Record<string, string> = { PATH: process.env.PATH ?? "/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" };
+  for (const [name, value] of Object.entries(env)) {
+    if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) carried[CARRIED + name] = value;
+  }
+  return carried;
+}
+
+/** Shell prefix that runs a command with only `env`, given back its names. */
+export function restoreEnv(env: Record<string, string>): string {
+  const vars = Object.keys(carriedEnv(env))
+    .filter((name) => name.startsWith(CARRIED))
+    .map((name) => `${name.slice(CARRIED.length)}="$${name}"`);
+  return `exec env -i ${vars.join(" ")}`;
+}
+
 async function collect(stream: ReadableStream<Uint8Array>, limit: number, save: (text: string) => void) {
   const decoder = new TextDecoder();
   let text = "";
@@ -48,8 +70,11 @@ interface RunOptions {
 }
 
 export async function run(argv: string[], opts: RunOptions = {}): Promise<RunResult> {
-  const cmd = opts.user ? ["su-exec", opts.user, ...argv] : argv;
-  const env = opts.user ? userEnv(opts.env) : (opts.env ?? process.env);
+  const asUser = userEnv(opts.env);
+  const cmd = opts.user
+    ? ["su-exec", opts.user, "/bin/sh", "-c", `${restoreEnv(asUser)} "$@"`, "sh", ...argv]
+    : argv;
+  const env = opts.user ? carriedEnv(asUser) : (opts.env ?? process.env);
   const { timeoutMs = RUN_TIMEOUT_MS, outputLimit = Infinity } = opts;
   let timer: Timer | undefined;
   try {

@@ -2,7 +2,7 @@ import {
   appendFileSync, closeSync, existsSync, openSync, readdirSync, readFileSync, readSync, rmSync, statSync, writeFileSync,
 } from "fs";
 import { join } from "path";
-import { run, runOrThrow, userEnv } from "./utils/exec";
+import { carriedEnv, restoreEnv, run, runOrThrow, userEnv } from "./utils/exec";
 
 const pm2Home = process.env.PM2_HOME ?? "/root/.pm2";
 
@@ -11,12 +11,8 @@ export type Pm2Status = "online" | "stopped" | "errored" | "launching" | string;
 // The PM2 daemon holds the agent's env and merges the CLI env into the app,
 // so the shell keeps only the names we set. Values never touch disk.
 export function wrapperScript(command: string, env: Record<string, string>): string {
-  const keep = Object.keys(env)
-    .filter((name) => /^[A-Za-z_][A-Za-z0-9_]*$/.test(name))
-    .map((name) => `${name}="$${name}"`)
-    .join(" ");
   const quoted = `'${command.replaceAll("'", `'\\''`)}'`;
-  return `exec env -i ${keep} /bin/sh -c ${quoted}`;
+  return `${restoreEnv(env)} /bin/sh -c ${quoted}`;
 }
 
 export async function start(
@@ -35,7 +31,7 @@ export async function start(
       "--output", "/dev/null", "--error", "/dev/null",
       "--", "-c", wrapperScript(command, appEnv),
     ],
-    { env: { ...appEnv, PM2_HOME: pm2Home } },
+    { env: { ...carriedEnv(appEnv), PM2_HOME: pm2Home } },
   );
   if (!result.ok) throw new Error(`pm2 start failed:\n${result.stderr || result.stdout}`);
 }
