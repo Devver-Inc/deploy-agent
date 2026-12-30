@@ -230,9 +230,12 @@ async function userStep(code: string, command: string, cwd: string, env: Record<
   }
 }
 
+const START_CRASHES = 5;
+
 async function assertRunning(name: string): Promise<void> {
   if (memoryNearLimit()) throw outOfMemory("The app", await pm2.logs(name, 50));
-  if ((await pm2.list()).get(name) === "errored") throw new Error("The process crashed.");
+  // PM2 restarts it forever: only a deploy gives up.
+  if ((await pm2.restarts(name)) >= START_CRASHES) throw new Error("The process crashed.");
 }
 
 const WORKER_CHECK_MS = 5000;
@@ -498,9 +501,9 @@ export function find(id: string): Release {
 type Desired = Deployment & { id: string; stopped?: boolean; preparing?: boolean };
 
 /** The service's desired deployments, the latest first, once both the backend and the git pod answer. */
-async function desiredDeployments(): Promise<Desired[] | undefined> {
+async function desiredDeployments(): Promise<Desired[]> {
   const { backendUrl, gitUrl, projectId, secret, service } = config;
-  for (let attempt = 0; attempt < 30; attempt++) {
+  for (let attempt = 1; ; attempt++) {
     const git = await fetch(`${gitUrl}/health`, { signal: AbortSignal.timeout(5000) }).catch(() => undefined);
     const response = git?.ok
       ? await fetch(`${backendUrl}/internal/projects/${projectId}/services/${service}/deployments`, {
@@ -508,29 +511,44 @@ async function desiredDeployments(): Promise<Desired[] | undefined> {
           signal: AbortSignal.timeout(30_000),
         }).catch(() => undefined)
       : undefined;
-    if (response?.ok) return (await response.json()) as Desired[];
+    const desired = response?.ok ? await response.json().catch(() => undefined) : undefined;
+    if (desired) return desired as Desired[];
+    if (attempt % 30 === 1) console.error("reconcile: backend or git pod unreachable, trying again");
     await Bun.sleep(10_000);
   }
-  return undefined;
 }
 
+const RETRY_MIN_MS = 60_000;
+const RETRY_MAX_MS = 30 * 60_000;
+
+/** Brings back what the backend wants, and tries again what failed until all of it runs. */
 export async function reconcile(): Promise<void> {
   if (!config.backendUrl) return;
   // Taken first: a deploy that ends during the wait is not in the backend's answer yet.
   const atBoot = store.all();
-  const desired = await desiredDeployments();
-  if (!desired) return console.error("reconcile: backend or git pod unreachable, keeping local state");
-
-  const ids = new Set(desired.map((d) => d.id));
-  for (const r of atBoot.filter((r) => !ids.has(r.id))) await remove(r.id);
-  for (const { id, stopped, preparing, ...spec } of desired) {
-    if (preparing && !store.get(id)) continue;
-    if (stopped) {
-      if (store.get(id)) await stop(id);
-      continue;
+  let failed: Set<string> | undefined;
+  for (let wait = RETRY_MIN_MS; ; wait = Math.min(wait * 2, RETRY_MAX_MS)) {
+    const desired = await desiredDeployments();
+    const attempt = async (id: string, action: () => Promise<unknown>) => {
+      try {
+        await action();
+        return true;
+      } catch (error) {
+        console.error(`reconcile of ${id} failed: ${toApiError(error).message}`);
+        return false;
+      }
+    };
+    if (!failed) {
+      const ids = new Set(desired.map((d) => d.id));
+      for (const r of atBoot.filter((r) => !ids.has(r.id))) await attempt(r.id, () => remove(r.id));
     }
-    await deploy(id, spec).catch((error) =>
-      console.error(`reconcile of ${id} failed: ${toApiError(error).message}`),
-    );
+    const todo: Desired[] = failed ? desired.filter((d) => failed!.has(d.id)) : desired;
+    failed = new Set();
+    for (const { id, stopped, preparing, ...spec } of todo) {
+      if ((preparing || stopped) && !store.get(id)) continue;
+      if (!(await attempt(id, () => (stopped ? stop(id) : deploy(id, spec))))) failed.add(id);
+    }
+    if (!failed.size) return;
+    await Bun.sleep(wait);
   }
 }
