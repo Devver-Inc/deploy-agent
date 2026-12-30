@@ -13,7 +13,7 @@ import { download } from "./release";
 import { config } from "./config";
 import { withRelease } from "./store";
 import { trimLogs, wrapperScript } from "./pm2";
-import { run, userEnv } from "./utils/exec";
+import { carriedEnv, run, userEnv } from "./utils/exec";
 import { heaviest, isNearLimit } from "./utils/memory";
 import { withDeadline } from "./utils/poll-until";
 import { resolvePathWithin } from "./utils/validation";
@@ -25,10 +25,22 @@ test("user commands never see the agent's env", async () => {
 
   const env = userEnv({ PORT: "3000" });
   const start = await run(["/bin/sh", "-c", wrapperScript(`echo "it's $PORT"; env`, env)], {
-    env: { ...env, DEVVER_SECRET: "leak" },
+    env: { ...carriedEnv(env), DEVVER_SECRET: "leak" },
   });
   expect(start.stdout).toContain("it's 3000");
   expect(start.stdout).not.toContain("DEVVER_SECRET");
+});
+
+test("a root process never sees the user's variables under their own names", async () => {
+  const user = userEnv({ PATH: "/evil:/usr/bin:/bin", NODE_OPTIONS: "--require /evil.js", LD_PRELOAD: "/evil.so", "bad-name": "x" });
+  const env = carriedEnv(user);
+  expect(env.PATH).toBe(process.env.PATH!);
+  expect(Object.keys(env).filter((name) => name !== "PATH" && !name.startsWith("DEVVER_ENV_"))).toEqual([]);
+
+  const app = await run(["/bin/sh", "-c", wrapperScript(`echo "$PATH|$NODE_OPTIONS"`, userEnv({ PATH: user.PATH!, NODE_OPTIONS: "x y" }))], {
+    env: carriedEnv(userEnv({ PATH: user.PATH!, NODE_OPTIONS: "x y" })),
+  });
+  expect(app.stdout).toBe("/evil:/usr/bin:/bin|x y\n");
 });
 
 test("the widget URL cannot break out of the nginx directive", () => {
