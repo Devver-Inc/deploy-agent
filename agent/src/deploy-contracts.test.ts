@@ -1,10 +1,10 @@
 import { expect, test } from "bun:test";
-import { linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "fs";
+import { linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
 import { prunePackageCaches } from "./caches";
 import { COMMIT_PATTERN, HOST_PATTERN, ID_PATTERN } from "./contract";
-import { envHash, lockHash, pruneShared } from "./deploy";
+import { envHash, lockHash, pruneShared, serviceDir } from "./deploy";
 import { routeList, routesMap, widgetConf } from "./nginx";
 import { nearestDeployed } from "./git";
 import { CpuCounter, render, samples } from "./metrics";
@@ -81,6 +81,15 @@ test("lock hash follows the lockfile, so unchanged deps are reused", () => {
 test("service.root stays inside the release", () => {
   expect(resolvePathWithin("/app/deployments/x/r", "web")).toBe("/app/deployments/x/r/web");
   expect(() => resolvePathWithin("/app/deployments/x/r", "../../y")).toThrow();
+});
+
+test("a symlink in the repo cannot move service.root out of it", () => {
+  const dir = mkdtempSync(join(tmpdir(), "root-"));
+  mkdirSync(join(dir, "apps/web"), { recursive: true });
+  symlinkSync("apps/web", join(dir, "web"));
+  symlinkSync(tmpdir(), join(dir, "out"));
+  expect(serviceDir(dir, "web")).toBe(join(dir, "web"));
+  expect(() => serviceDir(dir, "out")).toThrow("inside the repository");
 });
 
 test("an env change is a new deployment, key order is not", () => {

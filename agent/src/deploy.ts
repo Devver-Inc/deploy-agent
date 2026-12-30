@@ -1,5 +1,5 @@
 import { createHash } from "crypto";
-import { existsSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "fs";
+import { existsSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "fs";
 import { createServer, type AddressInfo } from "net";
 import { dirname, join } from "path";
 import type { Deployment, DeploymentStatus, Phase, ServiceSpec } from "./contract";
@@ -204,9 +204,12 @@ async function installDependencies(
   else await install();
 }
 
-function serviceDir(dir: string, root: string | undefined): string {
+export function serviceDir(dir: string, root: string | undefined): string {
   try {
-    return resolvePathWithin(dir, root);
+    const path = resolvePathWithin(dir, root);
+    // The repo can hold a symlink to anywhere.
+    if (existsSync(path)) resolvePathWithin(realpathSync(dir), realpathSync(path));
+    return path;
   } catch {
     throw new AgentError(400, "INVALID_ROOT", "service.root must stay inside the repository.");
   }

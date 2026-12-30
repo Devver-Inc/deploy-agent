@@ -13,3 +13,7 @@ DisableForwarding yes
 PermitTTY no
 PermitUserEnvironment no
 PrintMotd no
+
+# The gateway leaves a connection open when a client offers a member's key but
+# cannot sign with it.
+UnusedConnectionTimeout 10s
