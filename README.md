@@ -95,6 +95,8 @@ never moved. A Node app sent without `build`/`start` runs its `dev` script.
 A push only stores the code: deploys happen when the CLI asks the backend. On boot a service pod waits for
 the git pod and asks the backend for its desired deployments
 (`GET /internal/projects/:projectId/services/:service/deployments`), then applies them, the latest first. Stopped ones stay stopped.
+It waits as long as they are unreachable, and tries a deployment that failed again after 1 minute, then up to every 30.
+An app that crashes is restarted for as long as it does, at most every 15 s; a deploy gives up after 5 crashes.
 
 Install and build stop after 20 minutes each, or when the pod is about to run out of memory. When a running
 app fills the memory, only that app is restarted. Logs are trimmed at 20 MB, package caches at 1.5 GB.

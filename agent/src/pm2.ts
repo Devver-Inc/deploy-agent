@@ -30,7 +30,9 @@ export async function start(
     [
       "pm2", "start", "/bin/sh", "--name", name, "--cwd", cwd,
       "--interpreter", "none", "--uid", "deploy", "--gid", "deploy",
-      "--kill-timeout", "5000", "--max-restarts", "5", "--log", logFile(name),
+      "--kill-timeout", "5000", "--log", logFile(name),
+      // Never given up: what it crashed on, a database for one, may come back.
+      "--max-restarts", "1000000", "--exp-backoff-restart-delay", "100",
       // Else PM2 also writes each line to a second file.
       "--output", "/dev/null", "--error", "/dev/null",
       "--", "-c", wrapperScript(command, appEnv),
